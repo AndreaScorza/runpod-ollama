@@ -51,6 +51,25 @@ Tools that speak the OpenAI API can use `http://localhost:11434/v1`.
 
 Other commands: `./pod gpus`, `./pod status`, `./pod ssh`.
 
+## Gated Hugging Face models
+
+Some models can only be downloaded by an account that accepted their terms.
+Every pod can use the same key to sign in to that account:
+
+1. Accept the terms on the model's page.
+2. Create a key only for this, with no passphrase:
+
+   ```bash
+   ssh-keygen -t ed25519 -N "" -C runpod-ollama -f ~/.ssh/runpod-ollama-hf
+   ```
+
+3. Add the `.pub` file to https://huggingface.co/settings/keys.
+4. Set `OLLAMA_KEY=~/.ssh/runpod-ollama-hf` in `.env`.
+
+`./pod up` copies the private key to the pod over SSH. While the key is on your
+Hugging Face account, anyone holding it can act as you there, so do not reuse
+your normal SSH key, prefer `CLOUD=SECURE`, and remove it if you stop using it.
+
 ## Cost
 
 - The pod bills from `up` until `down`. Closing the tunnel does not stop it.
