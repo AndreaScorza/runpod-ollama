@@ -14,6 +14,7 @@ Usage: ./pod <command>
   gpus          list GPUs with 20 GB or more, with price and availability
   up            create the pod, wait for it and download the model
   tunnel        forward localhost to Ollama on the pod (leave it running)
+  agent         start OpenCode on the pod: the model can run commands there
   status        show the pod's state and hourly price
   ssh [cmd]     open a shell on the pod, or run a command there
   down          delete the pod, which ends the billing
@@ -28,7 +29,7 @@ load_config() {
   source ./.env
   : "${MODEL:=qwen3-coder:30b}" "${GPU:=NVIDIA GeForce RTX 4090}" "${CLOUD:=SECURE}"
   : "${DISK_GB:=60}" "${MAX_HOURS:=4}" "${SSH_KEY:=$HOME/.ssh/id_ed25519}" "${LOCAL_PORT:=11434}"
-  : "${MODEL_ALIAS:=}" "${OLLAMA_KEY:=}"
+  : "${MODEL_ALIAS:=}" "${OLLAMA_KEY:=}" "${AGENT_CONTEXT:=65536}"
   API=${RUNPOD_API_URL:-https://api.runpod.io}
   [[ -n "${RUNPOD_API_KEY:-}" ]] || die "RUNPOD_API_KEY is empty in .env"
   mkdir -p "$STATE_DIR"
@@ -169,6 +170,18 @@ cmd_ssh() {
   pod_ssh "root@$SSH_HOST" "$@"
 }
 
+cmd_agent() {
+  connect
+  tar -C agent -cf - setup.sh AGENTS.md |
+    pod_ssh "root@$SSH_HOST" 'mkdir -p /root/.agent && tar -C /root/.agent -xf - --no-same-owner'
+  pod_ssh "root@$SSH_HOST" \
+    "/root/.agent/setup.sh $(printf '%q %q' "$MODEL" "$AGENT_CONTEXT")"
+  # tmux keeps the agent working if the connection drops. The pod does not know every
+  # terminal type, so use a common one.
+  TERM=xterm-256color pod_ssh -t "root@$SSH_HOST" \
+    'tmux -u new-session -A -s agent -c /root/work opencode'
+}
+
 cmd_down() {
   need_pod
   api DELETE "/v2/pods/$POD_ID" || die "could not reach RunPod. Pod $POD_ID may still be billing"
@@ -183,7 +196,7 @@ cmd_down() {
 }
 
 case "${1:-}" in
-  gpus|up|tunnel|status|ssh|down)
+  gpus|up|tunnel|agent|status|ssh|down)
     command=$1; shift
     load_config
     "cmd_$command" "$@"

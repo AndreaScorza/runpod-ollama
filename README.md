@@ -49,7 +49,35 @@ curl http://localhost:11434/api/chat -d '{
 
 Tools that speak the OpenAI API can use `http://localhost:11434/v1`.
 
-Other commands: `./pod gpus`, `./pod status`, `./pod ssh`.
+## Let the model use the pod
+
+```bash
+./pod agent
+```
+
+This installs [OpenCode](https://opencode.ai), Node, npm and Python on the pod and
+opens OpenCode with your model. Ask for a task and the model runs commands, installs
+packages and edits files by itself, as root and **without asking first**.
+
+- Files go in `/root/work` on the pod. Copy them to and from your machine with:
+
+  ```bash
+  tar -cz my-project | ./pod ssh 'tar -C /root/work -xz'
+  ./pod ssh 'tar -C /root/work -cz .' > work.tar.gz
+  ```
+
+- To leave it working, press `Ctrl+b` then `d`. `./pod agent` brings you back.
+- Do not put passwords, API keys or private code on the pod while you use this.
+  Packages the agent installs can read everything there.
+- The Hugging Face key (`OLLAMA_KEY`) is removed from the pod first. Download any
+  other gated models before you start the agent.
+- RunPod puts a `RUNPOD_API_KEY` of its own on every pod, which the agent could read.
+- The agent is told to test only targets on the pod. That is an instruction, not a
+  block: the pod has normal internet access, and you are responsible for what it does.
+
+## Other commands
+
+`./pod gpus`, `./pod status`, `./pod ssh`.
 
 ## Gated Hugging Face models
 
@@ -80,6 +108,7 @@ your normal SSH key, prefer `CLOUD=SECURE`, and remove it if you stop using it.
 ## Good to know
 
 - Everything on the pod is lost at `down`. Keep your notes on your own machine.
-- The pod is for inference only. Do not run scans or attacks from it.
+- Do not scan or attack other systems from the pod. Run practice targets on the pod
+  itself.
 - With `CLOUD=COMMUNITY` the pod runs on third-party hardware. Do not send it
   anything confidential.
