@@ -1,0 +1,179 @@
+#!/usr/bin/env bash
+# Rent a RunPod GPU running Ollama, use it through an SSH tunnel, then delete it.
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")"
+STATE_DIR=.state
+ID_FILE=$STATE_DIR/pod-id
+KNOWN_HOSTS=$STATE_DIR/known_hosts
+
+usage() {
+  cat <<'USAGE'
+Usage: ./pod <command>
+
+  gpus          list GPUs with 20 GB or more, with price and availability
+  up            create the pod, wait for it and download the model
+  tunnel        forward localhost to Ollama on the pod (leave it running)
+  status        show the pod's state and hourly price
+  ssh [cmd]     open a shell on the pod, or run a command there
+  down          delete the pod, which ends the billing
+USAGE
+}
+
+die() { echo "error: $*" >&2; exit 1; }
+
+load_config() {
+  [[ -f .env ]] || die "no .env file. Run: cp .env.example .env"
+  # shellcheck disable=SC1091
+  source ./.env
+  : "${MODEL:=qwen3-coder:30b}" "${GPU:=NVIDIA GeForce RTX 4090}" "${CLOUD:=SECURE}"
+  : "${DISK_GB:=60}" "${MAX_HOURS:=4}" "${SSH_KEY:=$HOME/.ssh/id_ed25519}" "${LOCAL_PORT:=11434}"
+  API=${RUNPOD_API_URL:-https://api.runpod.io}
+  [[ -n "${RUNPOD_API_KEY:-}" ]] || die "RUNPOD_API_KEY is empty in .env"
+  mkdir -p "$STATE_DIR"
+}
+
+# api METHOD PATH [JSON]: sets HTTP_STATUS and BODY.
+# The key goes through a file descriptor so it never shows up in `ps`.
+api() {
+  local method=$1 path=$2 data=${3:-} out
+  local args=(-sS --max-time 60 -X "$method" -w '\n%{http_code}')
+  [[ -z "$data" ]] || args+=(-H 'Content-Type: application/json' --data "$data")
+  out=$(curl "${args[@]}" -H @<(printf 'Authorization: Bearer %s\n' "$RUNPOD_API_KEY") "$API$path") || return 1
+  HTTP_STATUS=${out##*$'\n'}
+  BODY=${out%$'\n'*}
+}
+
+api_ok() { [[ "$HTTP_STATUS" == 2* ]]; }
+
+api_die() { die "$1 (HTTP $HTTP_STATUS): $BODY"; }
+
+need_pod() {
+  [[ -s "$ID_FILE" ]] || die "no pod recorded here. Run: ./pod up"
+  POD_ID=$(<"$ID_FILE")
+}
+
+# Sets SSH_HOST and SSH_PORT. Returns 1 while the pod has no address yet.
+find_ssh() {
+  api GET "/v2/pods/$POD_ID" || return 1
+  [[ "$HTTP_STATUS" != 404 ]] || die "pod $POD_ID no longer exists. Run: ./pod down"
+  api_ok || return 1
+  POD_STATUS=$(jq -r .status <<<"$BODY")
+  [[ "$POD_STATUS" == RUNNING ]] || return 1
+  SSH_HOST=$(jq -r '.ssh.direct.host // empty' <<<"$BODY")
+  SSH_PORT=$(jq -r '.ssh.direct.port // empty' <<<"$BODY")
+  [[ -n "$SSH_HOST" && -n "$SSH_PORT" ]]
+}
+
+pod_ssh() {
+  ssh -i "$SSH_KEY" -p "$SSH_PORT" \
+    -o IdentitiesOnly=yes -o ConnectTimeout=10 \
+    -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+    -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$KNOWN_HOSTS" \
+    "$@"
+}
+
+connect() {
+  need_pod
+  find_ssh || die "the pod is not reachable yet (status: ${POD_STATUS:-unknown})"
+}
+
+cmd_gpus() {
+  api GET "/v2/catalog/gpus?include=AVAILABILITY&product=POD" || die "could not reach RunPod"
+  api_ok || api_die "could not list GPUs"
+  {
+    printf 'ID\tMEMORY\tSECURE\tCOMMUNITY\tAVAILABILITY\n'
+    jq -r '.gpus | map(select(.memory >= 20)) | sort_by(.price.secure // .price.community // 999)[]
+      | [.id, "\(.memory) GB",
+         (if .price.secure then "$\(.price.secure)/h" else "-" end),
+         (if .price.community then "$\(.price.community)/h" else "-" end),
+         (.availability // "-")] | @tsv' <<<"$BODY"
+  } | column -t -s $'\t'
+}
+
+cmd_up() {
+  [[ ! -s "$ID_FILE" ]] || die "pod $(<"$ID_FILE") is already recorded. Run ./pod status or ./pod down"
+  [[ -n "${IMAGE:-}" && "$IMAGE" != *your-github-name* ]] || die "set IMAGE in .env"
+  [[ -f "$SSH_KEY" && -f "$SSH_KEY.pub" ]] || die "SSH key $SSH_KEY (and its .pub) not found"
+
+  local stop_at request deadline
+  stop_at=$(date -u -d "+$MAX_HOURS hours" +%Y-%m-%dT%H:%M:%SZ)
+  request=$(jq -n --arg image "$IMAGE" --arg gpu "$GPU" --arg cloud "$CLOUD" \
+    --argjson disk "$DISK_GB" --arg stop "$stop_at" --arg model "$MODEL" \
+    --arg key "$(<"$SSH_KEY.pub")" '{
+      name: "ollama", image: $image, cloud: $cloud, disk: $disk, stopAt: $stop,
+      gpu: {id: $gpu, count: 1}, ports: ["22/tcp"],
+      env: {MODEL: $model, PUBLIC_KEY: $key}
+    }')
+
+  api POST /v2/pods "$request" ||
+    die "no answer from RunPod. Check the console: a pod may have been created and be billing."
+  api_ok || api_die "could not create the pod"
+  POD_ID=$(jq -r '.id // empty' <<<"$BODY")
+  [[ -n "$POD_ID" ]] || die "RunPod returned no pod id. Check the console. Answer: $BODY"
+  echo "$POD_ID" > "$ID_FILE"
+  rm -f "$KNOWN_HOSTS"
+  echo "Pod $POD_ID created: \$$(jq -r '.cost // "?"' <<<"$BODY")/hour, stops by itself at $stop_at"
+  trap 'echo "The pod is still billing. Delete it with: ./pod down" >&2' EXIT
+
+  echo "Waiting for the pod to start (usually a few minutes)..."
+  deadline=$((SECONDS + ${BOOT_TIMEOUT:-1200}))
+  until find_ssh && pod_ssh -o BatchMode=yes "root@$SSH_HOST" true 2>/dev/null; do
+    ((SECONDS < deadline)) || die "the pod did not become reachable (status: ${POD_STATUS:-unknown})"
+    sleep "${POLL_SECONDS:-5}"
+  done
+
+  echo "Connected. Downloading $MODEL..."
+  # start.sh is already downloading it. Pulling again joins that download and shows progress.
+  local tty=()
+  [[ ! -t 1 ]] || tty=(-t)
+  pod_ssh "${tty[@]}" "root@$SSH_HOST" \
+    "until ollama list >/dev/null 2>&1; do sleep 1; done; ollama pull $(printf %q "$MODEL")"
+
+  trap - EXIT
+  echo
+  echo "Ready. Next: ./pod tunnel"
+  echo "When you finish: ./pod down"
+}
+
+cmd_tunnel() {
+  connect
+  echo "Ollama is at http://localhost:$LOCAL_PORT (Ctrl+C closes the tunnel, not the pod)"
+  pod_ssh -N -o ExitOnForwardFailure=yes \
+    -L "127.0.0.1:$LOCAL_PORT:127.0.0.1:11434" "root@$SSH_HOST"
+}
+
+cmd_status() {
+  need_pod
+  api GET "/v2/pods/$POD_ID" || die "could not reach RunPod"
+  [[ "$HTTP_STATUS" != 404 ]] || die "pod $POD_ID no longer exists. Run ./pod down to forget it"
+  api_ok || api_die "could not read the pod"
+  jq -r '"\(.id)  \(.status)  \(.gpu.id // "no GPU")  $\(.cost // "?")/hour while running"' <<<"$BODY"
+}
+
+cmd_ssh() {
+  connect
+  pod_ssh "root@$SSH_HOST" "$@"
+}
+
+cmd_down() {
+  need_pod
+  api DELETE "/v2/pods/$POD_ID" || die "could not reach RunPod. Pod $POD_ID may still be billing"
+  if api_ok; then
+    echo "Pod $POD_ID deleted"
+  elif [[ "$HTTP_STATUS" == 404 ]]; then
+    echo "Pod $POD_ID was already gone"
+  else
+    api_die "could not delete pod $POD_ID, it may still be billing"
+  fi
+  rm -f "$ID_FILE" "$KNOWN_HOSTS"
+}
+
+case "${1:-}" in
+  gpus|up|tunnel|status|ssh|down)
+    command=$1; shift
+    load_config
+    "cmd_$command" "$@"
+    ;;
+  *) usage; [[ "${1:-help}" == help ]] || exit 1 ;;
+esac
